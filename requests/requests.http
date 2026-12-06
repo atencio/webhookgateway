@@ -1,0 +1,74 @@
+# Resilient Webhook & Event Gateway: pruebas manuales
+# Compatible con VS Code (extensión REST Client) y JetBrains Rider (en Rider cambia {{$guid}} por {{$uuid}}).
+#
+# La firma de payload.json con el secreto de desarrollo (Webhook:DefaultSecret = dev-secret-change-me) es fija.
+# Si modificas payload.json o el secreto, recalcula la firma:
+#   openssl dgst -sha256 -hmac 'dev-secret-change-me' < payload.json
+# (payload.json NO debe terminar en salto de línea; usa printf '%s' para regenerarlo).
+
+@baseUrl = http://localhost:5080
+@source = demo
+@signature = sha256=ddee7281f819fdfbf3a8e41e4d6120e4d3c5d7b9e4064b6b18511c5ffe5ddde0
+@fixedKey = demo-key-001
+@dlqId = 00000000-0000-0000-0000-000000000000
+
+### 1. Webhook nuevo (llave de idempotencia distinta en cada envío) -> 202 Accepted
+POST {{baseUrl}}/api/v1/webhooks/{{source}}
+Content-Type: application/json
+X-Hub-Signature-256: {{signature}}
+X-Idempotency-Key: {{$guid}}
+
+< ./payload.json
+
+### 2a. Idempotencia: primer envío con llave fija -> 202 Accepted
+POST {{baseUrl}}/api/v1/webhooks/{{source}}
+Content-Type: application/json
+X-Hub-Signature-256: {{signature}}
+X-Idempotency-Key: {{fixedKey}}
+
+< ./payload.json
+
+### 2b. Idempotencia: mismo envío otra vez -> 200 OK (o 409), mismo eventId, cabecera Idempotent-Replayed
+POST {{baseUrl}}/api/v1/webhooks/{{source}}
+Content-Type: application/json
+X-Hub-Signature-256: {{signature}}
+X-Idempotency-Key: {{fixedKey}}
+
+< ./payload.json
+
+### 3. Firma inválida -> 401
+POST {{baseUrl}}/api/v1/webhooks/{{source}}
+Content-Type: application/json
+X-Hub-Signature-256: sha256=0000000000000000000000000000000000000000000000000000000000000000
+X-Idempotency-Key: {{$guid}}
+
+< ./payload.json
+
+### 4. Sin firma -> 401
+POST {{baseUrl}}/api/v1/webhooks/{{source}}
+Content-Type: application/json
+X-Idempotency-Key: {{$guid}}
+
+< ./payload.json
+
+### 5. Sin X-Idempotency-Key -> 400
+POST {{baseUrl}}/api/v1/webhooks/{{source}}
+Content-Type: application/json
+X-Hub-Signature-256: {{signature}}
+
+< ./payload.json
+
+### 6. Health check (PostgreSQL + Redis) -> 200 / 503
+GET {{baseUrl}}/health
+
+### 7. Métricas Prometheus
+GET {{baseUrl}}/metrics
+
+### 8. Listar DLQ (todas)
+GET {{baseUrl}}/api/v1/dlq?page=1&pageSize=20
+
+### 9. Listar DLQ solo pendientes
+GET {{baseUrl}}/api/v1/dlq?status=Pending
+
+### 10. Reencolar un evento fallido (copia un Id de la petición 8 en @dlqId) -> 202 / 404 / 409
+POST {{baseUrl}}/api/v1/dlq/{{dlqId}}/retry
