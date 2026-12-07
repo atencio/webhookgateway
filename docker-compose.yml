@@ -25,6 +25,7 @@ services:
       Processing__FailureProbability: "0"
       Processing__ForwardUrl: "http://localhost:8080/api/v1/mock-receiver?failRate=0.3&delayMs=500"
       Host__ShutdownTimeoutSeconds: "40"
+      Swagger__Enabled: "true"
     expose:
       - "8080"
 
