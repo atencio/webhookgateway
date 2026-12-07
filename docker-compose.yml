@@ -1,0 +1,34 @@
+services:
+  redis:
+    container_name: webhook-redis
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --maxmemory 200mb --maxmemory-policy noeviction --appendonly yes
+    volumes:
+      - ./redis-data:/data
+    expose:
+      - "6379"
+
+  api:
+    container_name: webhook-api
+    build: .
+    restart: unless-stopped
+    stop_grace_period: 45s
+    depends_on:
+      - redis
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      DOTNET_GCHeapHardLimit: "0x10000000"
+      ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=webhook_gateway;Username=postgres;Password=${DB_PASSWORD}"
+      ConnectionStrings__Redis: "webhook-redis:6379"
+      Webhook__DefaultSecret: ${WEBHOOK_DEFAULT_SECRET}
+      Processing__FailureProbability: "0"
+      Processing__ForwardUrl: "http://localhost:8080/api/v1/mock-receiver?failRate=0.3&delayMs=500"
+      Host__ShutdownTimeoutSeconds: "40"
+    expose:
+      - "8080"
+
+networks:
+  default:
+    external: true
+    name: devops-net

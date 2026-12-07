@@ -72,3 +72,15 @@ GET {{baseUrl}}/api/v1/dlq?status=Pending
 
 ### 10. Reencolar un evento fallido (copia un Id de la petición 8 en @dlqId) -> 202 / 404 / 409
 POST {{baseUrl}}/api/v1/dlq/{{dlqId}}/retry
+
+### 11. Mock receiver: siempre responde 200
+POST {{baseUrl}}/api/v1/mock-receiver?failRate=0&delayMs=200
+Content-Type: application/json
+
+{"ping":true}
+
+### 12. Mock receiver: falla siempre con 500
+POST {{baseUrl}}/api/v1/mock-receiver?failRate=1
+Content-Type: application/json
+
+{"ping":true}

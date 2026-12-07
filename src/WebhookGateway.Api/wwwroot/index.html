@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="es" class="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Resilient Webhook &amp; Event Gateway · Panel de control</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="min-h-screen bg-slate-950 text-slate-200 antialiased">
+  <div class="mx-auto max-w-5xl px-4 py-8 space-y-6">
+
+    <header class="flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <h1 class="text-2xl font-bold text-white">Resilient Webhook &amp; Event Gateway</h1>
+        <p class="text-sm text-slate-400">HMAC · idempotencia · Redis Streams · Polly · Dead Letter Queue</p>
+      </div>
+      <nav class="flex gap-2 text-sm">
+        <a href="/swagger" target="_blank" class="rounded-md bg-slate-800 px-3 py-2 hover:bg-slate-700">Swagger</a>
+        <a href="/metrics" target="_blank" class="rounded-md bg-slate-800 px-3 py-2 hover:bg-slate-700">Métricas</a>
+        <a href="/health" target="_blank" class="rounded-md bg-slate-800 px-3 py-2 hover:bg-slate-700">Health</a>
+      </nav>
+    </header>
+
+    <!-- Simulador de tráfico -->
+    <section class="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+      <h2 class="text-lg font-semibold text-white">Simulador de tráfico</h2>
+      <div class="grid gap-4 sm:grid-cols-2">
+        <label class="block text-sm">
+          <span class="text-slate-400">Source</span>
+          <input id="source" value="demo" autocomplete="off"
+                 class="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 focus:outline-none focus:ring-2 focus:ring-cyan-500">
+        </label>
+        <label class="block text-sm">
+          <span class="text-slate-400">Secreto HMAC (Webhook:DefaultSecret)</span>
+          <input id="secret" type="password" autocomplete="off" placeholder="el secreto configurado en el servidor"
+                 class="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 focus:outline-none focus:ring-2 focus:ring-cyan-500">
+        </label>
+      </div>
+
+      <div class="text-sm">
+        <div class="flex items-center justify-between">
+          <span class="text-slate-400">Fallo simulado por intento (mock-receiver)</span>
+          <span id="failLabel" class="font-mono text-cyan-400">60%</span>
+        </div>
+        <input id="failRate" type="range" min="0" max="100" step="5" value="60" class="mt-2 w-full accent-cyan-500">
+        <p id="failHint" class="mt-1 text-xs text-slate-500"></p>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-3">
+        <button id="sendBtn"
+                class="rounded-md bg-cyan-600 px-4 py-2 font-medium text-white hover:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-50">
+          Simular tráfico (10 webhooks)
+        </button>
+        <span id="sendSummary" class="text-sm text-slate-400"></span>
+      </div>
+      <ul id="sendLog" class="grid gap-1 font-mono text-xs text-slate-400 sm:grid-cols-2"></ul>
+    </section>
+
+    <!-- Monitor de DLQ -->
+    <section class="rounded-xl border border-slate-800 bg-slate-900 p-5">
+      <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <h2 class="text-lg font-semibold text-white">Dead Letter Queue <span class="text-sm font-normal text-slate-400">(pendientes)</span></h2>
+        <div class="flex items-center gap-3 text-xs text-slate-400">
+          <span id="dlqTotal" class="rounded-full bg-slate-800 px-2 py-1 font-mono">0</span>
+          <span id="dlqStatus" class="flex items-center gap-1">
+            <span id="dlqDot" class="inline-block h-2 w-2 rounded-full bg-slate-600"></span>
+            <span id="dlqStatusText">conectando…</span>
+          </span>
+        </div>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-sm">
+          <thead class="text-xs uppercase text-slate-500">
+            <tr>
+              <th class="py-2 pr-3">Hora</th>
+              <th class="py-2 pr-3">Source</th>
+              <th class="py-2 pr-3">Evento</th>
+              <th class="py-2 pr-3">Intentos</th>
+              <th class="py-2 pr-3">Motivo del error</th>
+              <th class="py-2"></th>
+            </tr>
+          </thead>
+          <tbody id="dlqBody" class="divide-y divide-slate-800"></tbody>
+        </table>
+      </div>
+      <p class="mt-3 text-xs text-slate-500">
+        Se actualiza cada 3 s (en pausa si la pestaña está oculta). Al reintentar, el evento vuelve al stream;
+        si falla otra vez aparecerá como una fila nueva.
+      </p>
+    </section>
+  </div>
+
+  <div id="toast" class="pointer-events-none fixed bottom-4 right-4 hidden max-w-sm rounded-md bg-slate-800 px-4 py-3 text-sm shadow-lg"></div>
+
+<script>
+/* ===== HMAC-SHA256 ===== */
+// Web Crypto solo existe en contextos seguros (https/localhost); sobre http se usa la implementación pura.
+const enc = new TextEncoder();
+const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+
+const K = new Uint32Array([
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+]);
+const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+
+function sha256(bytes) {
+  const len = bytes.length;
+  const total = ((len + 9 + 63) >> 6) << 6;
+  const buf = new Uint8Array(total);
+  buf.set(bytes);
+  buf[len] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(total - 8, Math.floor(len / 0x20000000));
+  view.setUint32(total - 4, (len << 3) >>> 0);
+
+  const h = new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);
+  const w = new Uint32Array(64);
+
+  for (let i = 0; i < total; i += 64) {
+    for (let t = 0; t < 16; t++) w[t] = view.getUint32(i + t * 4);
+    for (let t = 16; t < 64; t++) {
+      const s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >>> 3);
+      const s1 = rotr(w[t - 2], 17) ^ rotr(w[t - 2], 19) ^ (w[t - 2] >>> 10);
+      w[t] = (w[t - 16] + s0 + w[t - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, hh] = h;
+    for (let t = 0; t < 64; t++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (hh + S1 + ch + K[t] + w[t]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      hh = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
+    h[4] = (h[4] + e) >>> 0; h[5] = (h[5] + f) >>> 0; h[6] = (h[6] + g) >>> 0; h[7] = (h[7] + hh) >>> 0;
+  }
+
+  const out = new Uint8Array(32);
+  const outView = new DataView(out.buffer);
+  h.forEach((v, i) => outView.setUint32(i * 4, v));
+  return out;
+}
+
+function hmacSha256Pure(keyBytes, msgBytes) {
+  let key = keyBytes.length > 64 ? sha256(keyBytes) : keyBytes;
+  const ipad = new Uint8Array(64).fill(0x36);
+  const opad = new Uint8Array(64).fill(0x5c);
+  key.forEach((b, i) => { ipad[i] ^= b; opad[i] ^= b; });
+  const inner = sha256(Uint8Array.from([...ipad, ...msgBytes]));
+  return sha256(Uint8Array.from([...opad, ...inner]));
+}
+
+async function hmacSha256Hex(secret, message) {
+  const keyBytes = enc.encode(secret);
+  const msgBytes = enc.encode(message);
+  if (globalThis.crypto && crypto.subtle) {
+    const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    return toHex(new Uint8Array(await crypto.subtle.sign('HMAC', key, msgBytes)));
+  }
+  return toHex(hmacSha256Pure(keyBytes, msgBytes));
+}
+/* ===== fin HMAC ===== */
+
+const $ = (id) => document.getElementById(id);
+const MAX_ATTEMPTS = 4; // 1 intento + 3 reintentos (Processing:MaxRetryAttempts)
+
+function uuid() {
+  const b = crypto.getRandomValues(new Uint8Array(16)); // disponible también sobre http
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = toHex(b);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+let toastTimer;
+function toast(message, isError = false) {
+  const el = $('toast');
+  el.textContent = message;
+  el.className = 'fixed bottom-4 right-4 max-w-sm rounded-md px-4 py-3 text-sm shadow-lg ' +
+    (isError ? 'bg-red-900 text-red-100' : 'bg-slate-800 text-slate-100');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 4000);
+}
+
+/* ===== Simulador ===== */
+function updateFailLabel() {
+  const pct = Number($('failRate').value);
+  $('failLabel').textContent = `${pct}%`;
+  const toDlq = Math.pow(pct / 100, MAX_ATTEMPTS) * 100;
+  $('failHint').textContent =
+    `Con ${MAX_ATTEMPTS} intentos (1 + 3 reintentos), ≈ ${toDlq.toFixed(1)}% de los eventos terminará en la DLQ.`;
+}
+$('failRate').addEventListener('input', updateFailLabel);
+updateFailLabel();
+
+$('secret').value = sessionStorage.getItem('gw-secret') || '';
+$('source').value = sessionStorage.getItem('gw-source') || 'demo';
+
+$('sendBtn').addEventListener('click', async () => {
+  const secret = $('secret').value;
+  const source = $('source').value.trim();
+  if (!secret || !source) { toast('Indica el source y el secreto HMAC.', true); return; }
+  sessionStorage.setItem('gw-secret', secret);
+  sessionStorage.setItem('gw-source', source);
+
+  const failRate = Number($('failRate').value) / 100;
+  const tally = { aceptados: 0, duplicados: 0, firma: 0, otros: 0 };
+  const log = $('sendLog');
+  log.replaceChildren();
+  $('sendBtn').disabled = true;
+
+  try {
+    for (let i = 1; i <= 10; i++) {
+      const body = JSON.stringify({
+        event: 'demo.order.created',
+        orderId: Math.floor(Date.now() / 1000) * 100 + i,
+        amount: Math.round(Math.random() * 50000) / 100,
+        mock: { failRate }
+      });
+      const signature = 'sha256=' + await hmacSha256Hex(secret, body);
+
+      let label;
+      try {
+        const res = await fetch(`/api/v1/webhooks/${encodeURIComponent(source)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': signature, 'X-Idempotency-Key': uuid() },
+          body
+        });
+        if (res.status === 202) { tally.aceptados++; label = '202 aceptado'; }
+        else if (res.status === 200 || res.status === 409) { tally.duplicados++; label = `${res.status} duplicado`; }
+        else if (res.status === 401) { tally.firma++; label = '401 firma inválida'; }
+        else { tally.otros++; label = `${res.status} error`; }
+      } catch {
+        tally.otros++; label = 'sin conexión';
+      }
+      const li = document.createElement('li');
+      li.textContent = `#${i} → ${label}`;
+      log.appendChild(li);
+    }
+  } finally {
+    $('sendBtn').disabled = false;
+  }
+
+  $('sendSummary').textContent =
+    `Aceptados: ${tally.aceptados} · Duplicados: ${tally.duplicados} · 401: ${tally.firma} · Otros: ${tally.otros}`;
+  if (tally.firma > 0) toast('Firma rechazada: revisa que el secreto coincida con el del servidor.', true);
+  loadDlq();
+});
+
+/* ===== Monitor DLQ ===== */
+let dlqTimer = null;
+let dlqBusy = false;
+
+function setStatus(online, text) {
+  $('dlqDot').className = 'inline-block h-2 w-2 rounded-full ' + (online ? 'bg-emerald-500' : 'bg-red-500');
+  $('dlqStatusText').textContent = text;
+}
+
+function cell(text, cls = '') {
+  const td = document.createElement('td');
+  td.className = 'py-2 pr-3 align-top ' + cls;
+  td.textContent = text;
+  return td;
+}
+
+function renderDlq(data) {
+  $('dlqTotal').textContent = String(data.total);
+  const body = $('dlqBody');
+  body.replaceChildren();
+
+  if (!data.items.length) {
+    const tr = document.createElement('tr');
+    const td = cell('Sin eventos fallidos pendientes', 'text-center text-slate-500 py-6');
+    td.colSpan = 6;
+    tr.appendChild(td);
+    body.appendChild(tr);
+    return;
+  }
+
+  for (const item of data.items) {
+    const tr = document.createElement('tr');
+    tr.appendChild(cell(new Date(item.failedAt).toLocaleTimeString(), 'whitespace-nowrap text-slate-400'));
+    tr.appendChild(cell(item.source));
+    tr.appendChild(cell(item.eventId.slice(0, 8), 'font-mono text-xs'));
+    tr.appendChild(cell(String(item.attempts), 'text-center'));
+    const err = cell(item.errorMessage, 'max-w-xs truncate text-red-300');
+    err.title = item.errorMessage;
+    tr.appendChild(err);
+
+    const action = document.createElement('td');
+    action.className = 'py-2 text-right align-top';
+    const btn = document.createElement('button');
+    btn.textContent = 'Reintentar';
+    btn.className = 'rounded-md bg-amber-600 px-3 py-1 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50';
+    btn.addEventListener('click', () => retry(item.id, btn));
+    action.appendChild(btn);
+    tr.appendChild(action);
+    body.appendChild(tr);
+  }
+}
+
+async function loadDlq() {
+  if (dlqBusy) return;
+  dlqBusy = true;
+  try {
+    const res = await fetch('/api/v1/dlq?status=Pending&page=1&pageSize=25');
+    if (!res.ok) throw new Error(String(res.status));
+    renderDlq(await res.json());
+    setStatus(true, 'en vivo · ' + new Date().toLocaleTimeString());
+  } catch {
+    setStatus(false, 'sin conexión con la API');
+  } finally {
+    dlqBusy = false;
+  }
+}
+
+async function retry(id, btn) {
+  btn.disabled = true;
+  try {
+    const res = await fetch(`/api/v1/dlq/${encodeURIComponent(id)}/retry`, { method: 'POST' });
+    if (res.status === 202) toast('Evento reencolado.');
+    else if (res.status === 409) toast('Ese evento ya fue reencolado.', true);
+    else if (res.status === 404) toast('Evento no encontrado.', true);
+    else toast(`Error al reintentar (${res.status}).`, true);
+  } catch {
+    toast('No se pudo contactar con la API.', true);
+  }
+  loadDlq();
+}
+
+function startPolling() {
+  if (dlqTimer) return;
+  loadDlq();
+  dlqTimer = setInterval(loadDlq, 3000);
+}
+function stopPolling() { clearInterval(dlqTimer); dlqTimer = null; }
+
+document.addEventListener('visibilitychange', () => (document.hidden ? stopPolling() : startPolling()));
+startPolling();
+</script>
+</body>
+</html>

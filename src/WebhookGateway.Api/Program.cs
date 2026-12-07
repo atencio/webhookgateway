@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.OpenApi.Models;
 using Prometheus;
 using Serilog;
 using Serilog.Formatting.Compact;
@@ -41,6 +42,15 @@ try
     builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
     builder.Services.AddProblemDetails();
 
+    // Swagger UI (se genera bajo demanda; desactivable con Swagger__Enabled=false).
+    var swaggerEnabled = builder.Configuration.GetValue("Swagger:Enabled", true);
+    if (swaggerEnabled)
+    {
+        builder.Services.AddEndpointsApiExplorer();
+        builder.Services.AddSwaggerGen(options => options.SwaggerDoc("v1",
+            new OpenApiInfo { Title = "Resilient Webhook & Event Gateway", Version = "v1" }));
+    }
+
     var app = builder.Build();
 
     app.UseSerilogRequestLogging(options =>
@@ -49,6 +59,17 @@ try
                 ? Serilog.Events.LogEventLevel.Debug
                 : Serilog.Events.LogEventLevel.Information);
     app.UseExceptionHandler();
+
+    // Micro-dashboard de demostración: wwwroot/index.html se sirve en "/".
+    app.UseDefaultFiles();
+    app.UseStaticFiles();
+
+    if (swaggerEnabled)
+    {
+        app.UseSwagger();
+        app.UseSwaggerUI();
+    }
+
     app.UseHttpMetrics();
     app.UseMiddleware<HmacSignatureMiddleware>();
 
@@ -56,6 +77,7 @@ try
     app.MapHealthChecks("/health", new HealthCheckOptions { ResponseWriter = HealthResponseWriter.WriteAsync });
     app.MapWebhookEndpoints();
     app.MapDlqEndpoints();
+    app.MapMockReceiverEndpoints();
 
     app.Run();
 }

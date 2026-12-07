@@ -1,0 +1,39 @@
+name: CI/CD .NET 8 Webhook Gateway
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  ci:
+    name: CI - Tests Unitarios (xUnit)
+    runs-on: self-hosted
+
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Ejecutar dotnet restore y dotnet test
+        run: docker run --rm -u "$(id -u):$(id -g)" -e DOTNET_CLI_HOME=/tmp/.dotnet -v "$PWD":/src -w /src https://microsoft.com sh -c "dotnet restore && dotnet test --configuration Release"
+
+  cd:
+    name: CD - Despliegue a Producción
+    needs: ci
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: self-hosted
+
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Inicializar tabla DeadLetterEvents en PostgreSQL
+        run: docker exec -i infra-postgres-1 psql -U postgres -d webhook_gateway < sql/init.sql
+
+      - name: Construir y levantar contenedores
+        env:
+          DB_PASSWORD: ${{ secrets.DOTNET_DB_PASSWORD }}
+          WEBHOOK_DEFAULT_SECRET: ${{ secrets.WEBHOOK_DEFAULT_SECRET }}
+        run: |
+          docker compose up -d --build
