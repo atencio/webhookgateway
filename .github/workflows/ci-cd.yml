@@ -16,8 +16,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Ejecutar dotnet restore y dotnet test
-        run: docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e DOTNET_CLI_HOME=/tmp/.dotnet -e DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 -v "$PWD":/src -w /src mcr.microsoft.com/dotnet/sdk:8.0 sh -c "dotnet restore && dotnet test --configuration Release"
-
+        run: docker run --rm -v "$PWD":/src -w /src mcr.microsoft.com/dotnet/sdk:8.0 sh -c "dotnet restore && dotnet test --configuration Release; EXIT_CODE=\$?; chown -R $(id -u):$(id -g) /src; exit \$EXIT_CODE"
   cd:
     name: CD - Despliegue a Producción
     needs: ci
